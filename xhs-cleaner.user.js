@@ -554,7 +554,8 @@
       <h3>小红书内容净化器 v1.5.2</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
       <label><input type="checkbox" id="c-showall"> 临时显示全部内容（仅本次会话）</label>
-      <label><input type="checkbox" id="c-nethook" ${config.netHook ? 'checked' : ''}> 增强识别（读取接口响应，可能影响页面加载，默认关）</label>
+      <label><input type="checkbox" id="c-nethook-once" ${config.netHookOnce ? 'checked' : ''}> 首屏抓取发布时间（仅读取首个 feed 响应一次，默认开）</label>
+      <label><input type="checkbox" id="c-nethook" ${config.netHook ? 'checked' : ''}> 增强识别（持续读取接口响应，可能影响页面加载，默认关）</label>
       <div class="row">
         <label style="margin:0"><input type="checkbox" id="c-ad" ${config.rules.ad ? 'checked' : ''}> 广告</label>
         <label style="margin:0"><input type="checkbox" id="c-low" ${config.rules.low ? 'checked' : ''}> 低质</label>
@@ -614,6 +615,7 @@
       config.minLikes = Math.max(0, Number(panel.querySelector('#c-likes').value) || 0);
       config.commentSpamThreshold = Math.max(2, Number(panel.querySelector('#c-spam').value) || 3);
       config.netHook = panel.querySelector('#c-nethook').checked;
+      config.netHookOnce = panel.querySelector('#c-nethook-once').checked;
       config.whitelist = panel.querySelector('#c-wl').value.split(/\n+/).map(s => s.trim()).filter(Boolean);
       config.adKeywords = splitWords(panel.querySelector('#c-adkw').value);
       config.lowKeywords = splitWords(panel.querySelector('#c-lowkw').value);
