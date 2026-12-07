@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小红书内容净化器（去广告 / 低质 / 旧帖 / 评论软广）
 // @namespace    https://github.com/workbuddy/xhs-cleaner
-// @version      1.4.0
-// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.4 修复控制台成片报错与页面加载异常：仅在顶层框架执行，延迟到水合完成后介入；v1.3 改为布局零侵入遮罩。纯本地过滤，不上传任何数据。
+// @version      1.5.0
+// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.5 彻底解决页面卡死：纯 CSS 遮罩零 DOM 插入、移除 MutationObserver、网络钩子默认关闭。纯本地过滤，不上传任何数据。
 // @author       WorkBuddy
 // @match        https://www.xiaohongshu.com/*
 // @match        https://xiaohongshu.com/*
@@ -65,6 +65,7 @@
       '优选', '折扣', '特价', '工厂', '批发', '优选官'
     ],
     commentSpamThreshold: 3, // 相同内容指纹重复达到该次数视为刷屏
+    netHook: false, // v1.5：默认关闭网络钩子（读取接口响应可能影响页面加载），可在面板开启
     whitelist: [] // 作者昵称，完全放行（笔记与评论均生效）
   };
 
@@ -93,6 +94,7 @@
   }
 
   let config = loadConfig();
+  let showAll = false; // 面板临时开关：不持久化，勾选即移除全部遮罩并暂停过滤
   const metaMap = new Map();             // noteId -> {title, author, likes, time}
   const processedCards = new WeakSet();
   const processedComments = new WeakSet();
@@ -221,6 +223,10 @@
     return false;
   }
 
+  // v1.5：网络钩子默认不安装。读取接口响应（clone + text + 深度遍历 JSON）在
+  // 大数据流 / SSE 长连接场景会持续占用主线程与内存，是页面卡死的首要嫌疑。
+  // 只有用户在面板显式开启「增强识别」时才挂钩；DOM 层已能覆盖绝大部分判定。
+  function installNetHooks() {
   // fetch：仅克隆 API 响应，静态资源零开销放行
   try {
     const origFetch = U.fetch;
@@ -231,7 +237,6 @@
           const reqUrl = typeof args[0] === 'string' ? args[0]
             : (args[0] && args[0].url) || '';
           // 只对完成的响应做轻量判断；clone().text() 仅留给 API/JSON 响应。
-          // 图片/视频等静态资源不会产生 clone 或文本读取，零额外开销。
           Promise.resolve(p).then(res => {
             if (res && typeof res.clone === 'function' && isApiCall(reqUrl, res)) {
               res.clone().text().then(tryIngestText).catch(() => {});
@@ -267,6 +272,7 @@
       return origSend.apply(this, args);
     };
   } catch (e) {}
+  } // installNetHooks
 
   /* ==================== 笔记规则判定 ==================== */
   function checkNote(note) {
@@ -363,52 +369,19 @@
 
   /* ==================== DOM 层：笔记卡片 ==================== */
 
-  // v1.3 核心修复：不再 display:none 卡片、不再插入兄弟节点。
-  // 小红书首页是瀑布流布局，卡片尺寸/位置由站点 JS 计算，隐藏或插入节点会让
-  // 容器高度归零 → 图片懒加载永不触发 → 页面表现为一直"加载中"。
-  // 现在改为在卡片内部叠加绝对定位遮罩：卡片原尺寸不变，页面布局完全不受影响。
+  // v1.5：纯 CSS 遮罩。不插入任何节点、不重建、不监听重渲染 —— 零循环风险。
+  // 只给卡片打一个 class + data 属性，遮罩由 CSS ::after 渲染：
+  // 卡片尺寸与文档流完全不变，图片懒加载不受影响。
+  // 站点重渲染最多把 class 清掉（漏遮一张），绝不会形成"清除→重建"的死循环。
   function concealCard(card, verdict, note) {
     if (!card.isConnected) return;
-    // 自愈：遮罩被站点重渲染清掉时重建
-    const existing = card.querySelector(':scope > .xhs-cleaner-mask');
-    if (card.dataset.xcConcealed === '1' && existing) return;
-
-    card.dataset.xcConcealed = '1';
-    card.dataset.xcReason = verdict.reason || '已过滤';
-    card.dataset.xcNoteId = note.id || '';
-    card.dataset.xcTitle = (note.title || '').slice(0, 28);
-    if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
-    if (existing) existing.remove();
-
-    const mask = document.createElement('div');
-    mask.className = 'xhs-cleaner-mask';
-    const box = document.createElement('div');
-    box.className = 'xc-box';
-    const label = document.createElement('span');
-    label.className = 'xc-label';
-    label.textContent = '已隐藏：' + verdict.reason;
-    const btn = document.createElement('button');
-    btn.className = 'xc-btn';
-    btn.textContent = '仍要查看';
-    btn.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (note.id) { allowed.add(note.id); persistAllowed(); }
-      card.dataset.xcConcealed = '';
-      mask.remove();
-    };
-    box.appendChild(label);
-    if (note.title) {
-      const sub = document.createElement('span');
-      sub.className = 'xc-sub';
-      sub.textContent = note.title.slice(0, 28);
-      box.appendChild(sub);
-    }
-    box.appendChild(btn);
-    mask.appendChild(box);
-    // 阻断点击穿透到卡片链接
-    mask.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); });
-    card.appendChild(mask);
+    if (card.classList.contains('xc-hidden')) return;
+    card.classList.add('xc-hidden');
+    try {
+      card.dataset.xcReason = '已隐藏：' + (verdict.reason || '已过滤');
+      if (note && note.id) card.dataset.xcNoteId = note.id;
+      if (note && note.title) card.dataset.xcTitle = note.title.slice(0, 28);
+    } catch (e) {}
   }
   function extractFromCard(card) {
     const link = card.querySelector('a[href*="/explore/"], a[href*="/discovery/item/"], a.cover');
@@ -433,19 +406,13 @@
   }
 
   function scanCards() {
-    if (!config.enabled) return;
-    const cards = document.querySelectorAll('section.note-item, .note-item, .feeds-page .note-item');
-    cards.forEach(card => {
-      // 已遮盖的卡片：只做自愈（遮罩被站点重渲染清掉时重建），不重复判定
-      if (card.dataset.xcConcealed === '1') {
-        if (!card.querySelector(':scope > .xhs-cleaner-mask')) {
-          concealCard(card, { reason: card.dataset.xcReason || '已过滤' },
-            { id: card.dataset.xcNoteId || '', title: card.dataset.xcTitle || '' });
-        }
-        return;
-      }
-      if (processedCards.has(card)) return;
-      if (!card.querySelector('.title, a.cover, a[href*="/explore/"]')) return;
+    if (!config.enabled || showAll) return;
+    const cards = document.querySelectorAll('.note-item');
+    for (let i = 0; i < cards.length; i++) {
+      const card = cards[i];
+      if (card.classList.contains('xc-hidden')) continue;
+      if (processedCards.has(card)) continue;
+      if (!card.querySelector('.title, a.cover, a[href*="/explore/"]')) continue;
       processedCards.add(card);
       stats.scanned++;
       const note = extractFromCard(card);
@@ -455,7 +422,7 @@
         stats[verdict.category]++;
         concealCard(card, verdict, note);
       }
-    });
+    }
     updateBadge();
   }
 
@@ -473,59 +440,36 @@
     };
   }
 
-  // 评论同样改为覆盖式遮罩：不 display:none，避免改变评论列表高度影响分页/懒加载。
+  // 评论同样用纯 CSS 遮罩，保留高度，不影响分页/懒加载。
   function concealComment(el, verdict, c) {
     if (!el.isConnected) return;
-    const existing = el.querySelector(':scope > .xhs-cleaner-cmask');
-    if (el.dataset.xcConcealed === '1' && existing) return;
-    el.dataset.xcConcealed = '1';
-    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
-    if (existing) existing.remove();
-    const key = c.fingerprint || c.content.slice(0, 16);
-    const mask = document.createElement('div');
-    mask.className = 'xhs-cleaner-cmask';
-    const label = document.createElement('span');
-    label.className = 'xc-label';
-    label.textContent = '已隐藏评论：' + verdict.reason;
-    const btn = document.createElement('button');
-    btn.className = 'xc-btn';
-    btn.textContent = '仍要看';
-    btn.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (key) { allowed.add('c:' + key); persistAllowed(); }
-      el.dataset.xcConcealed = '';
-      mask.remove();
-    };
-    mask.appendChild(label);
-    mask.appendChild(btn);
-    mask.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); });
-    el.appendChild(mask);
+    if (el.classList.contains('xc-chidden')) return;
+    el.classList.add('xc-chidden');
+    try { el.dataset.xcReason = '已隐藏评论：' + (verdict.reason || '已过滤'); } catch (e) {}
+    if (c && (c.fingerprint || c.content)) {
+      try { el.dataset.xcKey = c.fingerprint || String(c.content).slice(0, 16); } catch (e) {}
+    }
   }
 
   function scanComments() {
-    if (!config.enabled || !config.rules.comment) return;
+    if (!config.enabled || showAll || !config.rules.comment) return;
     const items = document.querySelectorAll('.comment-item');
-    items.forEach(el => {
-      if (el.dataset.xcConcealed === '1') {
-        if (!el.querySelector(':scope > .xhs-cleaner-cmask')) {
-          concealComment(el, { reason: '已过滤' }, { content: '', fingerprint: '' });
-        }
-        return;
-      }
-      if (processedComments.has(el)) return;
+    for (let i = 0; i < items.length; i++) {
+      const el = items[i];
+      if (el.classList.contains('xc-chidden')) continue;
+      if (processedComments.has(el)) continue;
       const contentEl = el.querySelector('.note-text, .ai-comment-text-container, .text-content, .desc');
-      if (!contentEl) return;
+      if (!contentEl) continue;
       processedComments.add(el);
       const c = extractFromComment(el);
-      if (!c.content) return;
+      if (!c.content) continue;
       stats.commentScanned++;
       const verdict = checkComment(c);
       if (verdict) {
         stats.comment++;
         concealComment(el, verdict, c);
       }
-    });
+    }
   }
 
   /* ==================== UI 面板 ==================== */
@@ -552,19 +496,17 @@
       #xhs-cleaner-panel .tip{color:#999;font-size:11px;line-height:1.5;margin-top:8px;}
       #xhs-cleaner-panel .stats{background:#f8f8f8;border-radius:6px;padding:8px;font-size:12px;color:#666;}
       #xhs-cleaner-panel .sec{margin-top:10px;padding-top:8px;border-top:1px solid #eee;font-weight:600;font-size:12px;color:#555;}
-      /* v1.3 覆盖式遮罩：绝对定位在卡片内部，不改变卡片尺寸与文档流 */
-      .xhs-cleaner-mask{position:absolute;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
-        background:rgba(250,250,250,.97);border-radius:inherit;padding:12px;box-sizing:border-box;cursor:default;}
-      .xhs-cleaner-mask .xc-box{display:flex;flex-direction:column;align-items:center;gap:7px;text-align:center;}
-      .xhs-cleaner-mask .xc-label{color:#888;font-size:12px;line-height:1.5;}
-      .xhs-cleaner-mask .xc-sub{color:#bbb;font-size:11px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-      .xhs-cleaner-mask .xc-btn{border:1px solid #ff2e4d;color:#ff2e4d;background:#fff;border-radius:14px;
-        padding:3px 12px;cursor:pointer;font-size:12px;}
-      .xhs-cleaner-cmask{position:absolute;inset:0;z-index:20;display:flex;align-items:center;gap:8px;
-        background:rgba(255,245,246,.97);border-radius:4px;padding:4px 10px;box-sizing:border-box;font-size:12px;cursor:default;}
-      .xhs-cleaner-cmask .xc-label{color:#999;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-      .xhs-cleaner-cmask .xc-btn{border:1px solid #ff2e4d;color:#ff2e4d;background:#fff;border-radius:12px;
-        padding:1px 8px;cursor:pointer;font-size:11px;flex-shrink:0;}
+      /* v1.5 纯 CSS 遮罩：伪元素渲染，零 DOM 插入，卡片尺寸/文档流不变 */
+      .note-item.xc-hidden{position:relative!important;pointer-events:none!important;}
+      .note-item.xc-hidden::after{content:attr(data-xc-reason);position:absolute;inset:0;z-index:20;
+        display:flex;align-items:center;justify-content:center;text-align:center;padding:14px;
+        box-sizing:border-box;background:rgba(250,250,250,.97);color:#999;font-size:12px;
+        line-height:1.6;border-radius:inherit;white-space:pre-line;}
+      .comment-item.xc-chidden{position:relative!important;pointer-events:none!important;}
+      .comment-item.xc-chidden::after{content:attr(data-xc-reason);position:absolute;inset:0;z-index:20;
+        display:flex;align-items:center;padding:4px 10px;box-sizing:border-box;
+        background:rgba(255,245,246,.97);color:#999;font-size:12px;border-radius:4px;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
     `;
     document.head.appendChild(st);
   }
@@ -580,8 +522,10 @@
     panel.id = 'xhs-cleaner-panel';
     panel.style.display = 'none';
     panel.innerHTML = `
-      <h3>小红书内容净化器 v1.4</h3>
+      <h3>小红书内容净化器 v1.5</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
+      <label><input type="checkbox" id="c-showall"> 临时显示全部内容（仅本次会话）</label>
+      <label><input type="checkbox" id="c-nethook" ${config.netHook ? 'checked' : ''}> 增强识别（读取接口响应，可能影响页面加载，默认关）</label>
       <div class="row">
         <label style="margin:0"><input type="checkbox" id="c-ad" ${config.rules.ad ? 'checked' : ''}> 广告</label>
         <label style="margin:0"><input type="checkbox" id="c-low" ${config.rules.low ? 'checked' : ''}> 低质</label>
@@ -623,6 +567,14 @@
     document.body.appendChild(panel);
 
     panel.querySelector('#c-close').onclick = () => { panel.style.display = 'none'; };
+    panel.querySelector('#c-showall').onchange = (e) => {
+      showAll = e.target.checked;
+      if (showAll) {
+        document.querySelectorAll('.note-item.xc-hidden, .comment-item.xc-chidden').forEach(n => {
+          n.classList.remove('xc-hidden', 'xc-chidden');
+        });
+      }
+    };
     panel.querySelector('#c-save').onclick = () => {
       config.enabled = panel.querySelector('#c-en').checked;
       config.rules.ad = panel.querySelector('#c-ad').checked;
@@ -632,6 +584,7 @@
       config.maxAgeDays = Math.max(1, Number(panel.querySelector('#c-age').value) || 180);
       config.minLikes = Math.max(0, Number(panel.querySelector('#c-likes').value) || 0);
       config.commentSpamThreshold = Math.max(2, Number(panel.querySelector('#c-spam').value) || 3);
+      config.netHook = panel.querySelector('#c-nethook').checked;
       config.whitelist = panel.querySelector('#c-wl').value.split(/\n+/).map(s => s.trim()).filter(Boolean);
       config.adKeywords = splitWords(panel.querySelector('#c-adkw').value);
       config.lowKeywords = splitWords(panel.querySelector('#c-lowkw').value);
@@ -694,67 +647,42 @@
           hooks: { fetch: !!(U.fetch && U.fetch.__xcHooked) },
           dom: {
             noteItems: cards.length,
-            concealedCards: document.querySelectorAll('.xhs-cleaner-mask').length,
+            concealedCards: document.querySelectorAll('.note-item.xc-hidden').length,
             commentItems: document.querySelectorAll('.comment-item').length,
-            concealedComments: document.querySelectorAll('.xhs-cleaner-cmask').length,
+            concealedComments: document.querySelectorAll('.comment-item.xc-chidden').length,
             media: media.length,
             mediaLoaded: loaded
           },
           stats: Object.assign({}, stats)
         };
       };
+      U.__xhsCleanerScan = function () {
+        try { scanCards(); scanComments(); } catch (e) {}
+        return { scanned: stats.scanned, concealed: document.querySelectorAll('.note-item.xc-hidden').length };
+      };
       U.__xhsCleanerOff = function () {
         try {
-          config.enabled = false;
-          document.querySelectorAll('.xhs-cleaner-mask, .xhs-cleaner-cmask').forEach(n => n.remove());
-          document.querySelectorAll('[data-xc-concealed]').forEach(n => { n.dataset.xcConcealed = ''; });
+          showAll = true;
+          document.querySelectorAll('.note-item.xc-hidden, .comment-item.xc-chidden').forEach(n => {
+            n.classList.remove('xc-hidden', 'xc-chidden');
+          });
         } catch (e) {}
-        return '已临时关闭过滤（刷新页面即恢复原状）';
+        return '已临时显示全部内容（刷新页面即恢复过滤）';
       };
     } catch (e) {}
   }
 
   /* ==================== 启动 ==================== */
-  // 扫描调度：节流合并 + 后台标签页跳过 + 忽略自身节点引起的 DOM 变动，
-  // 避免扫描 → 插入遮罩 → 再次触发扫描的自我循环。
-  let scanScheduled = false;
-
-  function isOurNode(node) {
-    if (!node || node.nodeType !== 1) return true;
-    const cls = node.classList;
-    if (cls && (cls.contains('xhs-cleaner-mask') || cls.contains('xhs-cleaner-cmask'))) return true;
-    return node.id === 'xhs-cleaner-fab' || node.id === 'xhs-cleaner-panel' || node.id === 'xhs-cleaner-style';
-  }
-
-  function scheduleScan() {
-    if (scanScheduled) return;
-    scanScheduled = true;
-    setTimeout(() => {
-      scanScheduled = false;
-      if (document.hidden) return;
-      try { scanCards(); scanComments(); } catch (e) {}
-    }, 500);
-  }
-
   function start() {
     exposeDiagnostics();
     initUI();
-    try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
-    setTimeout(() => {
-      try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
-      scheduleScan();
-    }, 1500);
-    const mo = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        const nodes = m.addedNodes.length ? m.addedNodes : m.removedNodes;
-        for (const node of nodes) {
-          if (!isOurNode(node)) { scheduleScan(); return; }
-        }
-      }
-    });
-    mo.observe(document.body, { childList: true, subtree: true });
-    // 低频兜底：5 秒一次（替代 3 秒），配合 500ms 节流
-    setInterval(scheduleScan, 5000);
+    if (config.netHook) {
+      try { installNetHooks(); } catch (e) {}
+    }
+    // v1.5：纯轮询，不使用 MutationObserver。
+    // 彻底消除"扫描 → 改 class → 触发 MO → 再扫描"的自我循环风险。
+    setTimeout(() => { try { scanCards(); scanComments(); } catch (e) {} }, 600);
+    setInterval(() => { try { scanCards(); scanComments(); } catch (e) {} }, 1500);
     setInterval(updateStatsPanel, 3000);
   }
 
