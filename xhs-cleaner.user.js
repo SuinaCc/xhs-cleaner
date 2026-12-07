@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小红书内容净化器（去广告 / 低质 / 旧帖 / 评论软广）
 // @namespace    https://github.com/workbuddy/xhs-cleaner
-// @version      1.5.1
-// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.5 纯 CSS 遮罩零 DOM 插入解决卡顿；v1.5.1 恢复首屏发布时间来源。纯本地过滤，不上传任何数据。
+// @version      1.5.2
+// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.5 纯 CSS 遮罩零 DOM 插入解决卡顿；v1.5.2 恢复发布时间来源（仅首屏抓一次接口）。纯本地过滤，不上传任何数据。
 // @author       WorkBuddy
 // @match        https://www.xiaohongshu.com/*
 // @match        https://xiaohongshu.com/*
@@ -65,7 +65,8 @@
       '优选', '折扣', '特价', '工厂', '批发', '优选官'
     ],
     commentSpamThreshold: 3, // 相同内容指纹重复达到该次数视为刷屏
-    netHook: false, // v1.5：默认关闭网络钩子（读取接口响应可能影响页面加载），可在面板开启
+    netHook: false, // 面板可开：持续读取接口响应（可能影响加载，默认关）
+    netHookOnce: true, // 内建：仅读取首个 feed 响应获取发布时间，抓完立即还原 fetch，风险极低
     whitelist: [] // 作者昵称，完全放行（笔记与评论均生效）
   };
 
@@ -226,29 +227,42 @@
   // v1.5：网络钩子默认不安装。读取接口响应（clone + text + 深度遍历 JSON）在
   // 大数据流 / SSE 长连接场景会持续占用主线程与内存，是页面卡死的首要嫌疑。
   // 只有用户在面板显式开启「增强识别」时才挂钩；DOM 层已能覆盖绝大部分判定。
-  function installNetHooks() {
-  // fetch：仅克隆 API 响应，静态资源零开销放行
-  try {
-    const origFetch = U.fetch;
-    if (typeof origFetch === 'function') {
-      U.fetch = function (...args) {
-        const p = origFetch.apply(this, args);
-        try {
-          const reqUrl = typeof args[0] === 'string' ? args[0]
-            : (args[0] && args[0].url) || '';
-          // 只对完成的响应做轻量判断；clone().text() 仅留给 API/JSON 响应。
-          Promise.resolve(p).then(res => {
-            if (res && typeof res.clone === 'function' && isApiCall(reqUrl, res)) {
+  // onceOnly = true 时：只等第一个 feed 响应，读完后立刻把 fetch 还原成原生实现，
+  // 后续请求零开销；若 30 秒内没等到 feed 响应也同样还原，绝不长期挂钩。
+  function installNetHooks(onceOnly) {
+    // fetch：只读克隆 API 响应，静态资源零开销放行
+    try {
+      const origFetch = U.fetch;
+      if (typeof origFetch === 'function') {
+        let spent = false;
+        U.fetch = function (...args) {
+          const p = origFetch.apply(this, args);
+          if (onceOnly && spent) return p;
+          try {
+            const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+            Promise.resolve(p).then(res => {
+              if (!res || typeof res.clone !== 'function' || !isApiCall(reqUrl, res)) return res;
+              if (onceOnly) {
+                if (!/feed|recommend|homefeed|note/i.test(reqUrl)) return res;
+                spent = true;
+                U.fetch = origFetch; // 抓到首个 feed 响应即还原
+              }
               res.clone().text().then(tryIngestText).catch(() => {});
-            }
-            return res;
-          }).catch(() => {});
-        } catch (e) {}
-        return p;
-      };
-      U.fetch.__xcHooked = true;
-    }
-  } catch (e) {}
+              return res;
+            }).catch(() => {});
+          } catch (e) {}
+          return p;
+        };
+        U.fetch.__xcHooked = true;
+        if (onceOnly) {
+          setTimeout(() => {
+            if (!spent) { spent = true; try { U.fetch = origFetch; } catch (e) {} }
+          }, 30000);
+        }
+      }
+    } catch (e) {}
+
+    if (onceOnly) return; // 一次性模式不装 XHR 钩子
 
   // XHR：先装 open 记录 URL，再装 send 判断是否为 API
   try {
@@ -537,7 +551,7 @@
     panel.id = 'xhs-cleaner-panel';
     panel.style.display = 'none';
     panel.innerHTML = `
-      <h3>小红书内容净化器 v1.5.1</h3>
+      <h3>小红书内容净化器 v1.5.2</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
       <label><input type="checkbox" id="c-showall"> 临时显示全部内容（仅本次会话）</label>
       <label><input type="checkbox" id="c-nethook" ${config.netHook ? 'checked' : ''}> 增强识别（读取接口响应，可能影响页面加载，默认关）</label>
@@ -703,7 +717,9 @@
     // 是首屏帖子发布时间的主要来源（此前误随网络钩子一起被关掉了）。
     try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
     if (config.netHook) {
-      try { installNetHooks(); } catch (e) {}
+      try { installNetHooks(false); } catch (e) {}
+    } else if (config.netHookOnce) {
+      try { installNetHooks(true); } catch (e) {}
     }
     // v1.5：纯轮询，不使用 MutationObserver。
     // 彻底消除"扫描 → 改 class → 触发 MO → 再扫描"的自我循环风险。
