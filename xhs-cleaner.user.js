@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小红书内容净化器（去广告 / 低质 / 旧帖 / 评论软广）
 // @namespace    https://github.com/workbuddy/xhs-cleaner
-// @version      1.5.0
-// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.5 彻底解决页面卡死：纯 CSS 遮罩零 DOM 插入、移除 MutationObserver、网络钩子默认关闭。纯本地过滤，不上传任何数据。
+// @version      1.5.1
+// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.5 纯 CSS 遮罩零 DOM 插入解决卡顿；v1.5.1 恢复首屏发布时间来源。纯本地过滤，不上传任何数据。
 // @author       WorkBuddy
 // @match        https://www.xiaohongshu.com/*
 // @match        https://xiaohongshu.com/*
@@ -396,13 +396,28 @@
     const likeEl = card.querySelector('.like-wrapper .count, .count, .interactions .like .count');
     const meta = metaMap.get(id) || {};
     const text = card.innerText || '';
+    // 只把「匹配到的时间片段」交给 parseTime，而不是整段卡片文本；
+    // 整段传参会让 parseTime 误抓标题里的数字（例如评分 4.5、价格 1999）。
+    const timeText = extractTimeText(card, text);
     return {
       id: id || (card.getAttribute('data-note-id') || ''),
       title: (titleEl && titleEl.textContent || meta.title || '').trim(),
       author: (authorEl && authorEl.textContent || meta.author || '').trim(),
       likes: likeEl ? parseCount(likeEl.textContent) : (meta.likes != null ? meta.likes : -1),
-      time: meta.time != null ? meta.time : (text.match(/\d+\s*(?:天|个月|年|周)前|昨天|前天|\d{4}-\d{1,2}-\d{1,2}/) ? text : null)
+      time: meta.time != null ? meta.time : timeText
     };
+  }
+
+  // 从卡片里找发布时间：优先专用时间元素，再退回全文精确匹配。
+  function extractTimeText(card, text) {
+    const TIME_RE = /(\d+\s*(?:秒|分钟|小时|天|周|个月|年)前|刚刚|昨天|前天|今天|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}[-/.月]\d{1,2}[日号])/;
+    const el = card.querySelector('[class*="time"], [class*="date"], .publish-time, .bottom .time');
+    if (el) {
+      const m = (el.textContent || '').match(TIME_RE);
+      if (m) return m[1];
+    }
+    const m = text.match(TIME_RE);
+    return m ? m[1] : null;
   }
 
   function scanCards() {
@@ -522,7 +537,7 @@
     panel.id = 'xhs-cleaner-panel';
     panel.style.display = 'none';
     panel.innerHTML = `
-      <h3>小红书内容净化器 v1.5</h3>
+      <h3>小红书内容净化器 v1.5.1</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
       <label><input type="checkbox" id="c-showall"> 临时显示全部内容（仅本次会话）</label>
       <label><input type="checkbox" id="c-nethook" ${config.netHook ? 'checked' : ''}> 增强识别（读取接口响应，可能影响页面加载，默认关）</label>
@@ -605,7 +620,13 @@
   function updateStatsPanel() {
     const el = document.getElementById('c-stats');
     if (!el) return;
-    el.textContent = `扫描 笔记${stats.scanned}/评论${stats.commentScanned} · 广告${stats.ad} · 低质${stats.low} · 旧帖${stats.old} · 评论软广${stats.comment} · 时间未知${stats.unknownTime}`;
+    let text = `扫描 笔记${stats.scanned}/评论${stats.commentScanned} · 广告${stats.ad} · 低质${stats.low} · 旧帖${stats.old} · 评论软广${stats.comment} · 时间未知${stats.unknownTime}`;
+    // 推荐流卡片本身通常不渲染发布时间，时间未知占比高时给出解释，避免误解为脚本失效
+    if (stats.scanned > 0 && stats.unknownTime / stats.scanned > 0.6) {
+      text += '\n推荐流卡片不带发布时间，「旧帖」规则请在搜索结果 / 个人主页等带日期的页面使用';
+    }
+    el.textContent = text;
+    el.style.whiteSpace = 'pre-line';
   }
 
   function initUI() {
@@ -645,6 +666,8 @@
           enabled: config.enabled,
           rules: Object.assign({}, config.rules),
           hooks: { fetch: !!(U.fetch && U.fetch.__xcHooked) },
+          metaCount: metaMap.size,
+          hasInitialState: !!U.__INITIAL_STATE__,
           dom: {
             noteItems: cards.length,
             concealedCards: document.querySelectorAll('.note-item.xc-hidden').length,
@@ -676,6 +699,9 @@
   function start() {
     exposeDiagnostics();
     initUI();
+    // v1.5.1：__INITIAL_STATE__ 是页面自带全局变量，读取零网络开销，
+    // 是首屏帖子发布时间的主要来源（此前误随网络钩子一起被关掉了）。
+    try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
     if (config.netHook) {
       try { installNetHooks(); } catch (e) {}
     }
