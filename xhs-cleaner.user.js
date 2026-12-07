@@ -1,14 +1,16 @@
 // ==UserScript==
 // @name         小红书内容净化器（去广告 / 低质 / 旧帖 / 评论软广）
 // @namespace    https://github.com/workbuddy/xhs-cleaner
-// @version      1.1.0
-// @description  在小红书网页版自动识别并隐藏变相广告、低质水文、陈旧笔记与评论区软广（导流、伪体验、营销号、刷屏）；支持自定义关键词、阈值、白名单与统计。纯本地过滤，不上传任何数据。
+// @version      1.3.0
+// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.3 修复页面卡加载：改为布局零侵入的覆盖式遮罩，不再 display:none / 插入兄弟节点，避免破坏瀑布流高度与图片懒加载。纯本地过滤，不上传任何数据。
 // @author       WorkBuddy
 // @match        https://www.xiaohongshu.com/*
 // @match        https://xiaohongshu.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
+// @updateURL    https://raw.githubusercontent.com/SuinaCc/xhs-cleaner/main/xhs-cleaner.user.js
+// @downloadURL  https://raw.githubusercontent.com/SuinaCc/xhs-cleaner/main/xhs-cleaner.user.js
 // @run-at       document-start
 // ==/UserScript==
 
@@ -191,21 +193,39 @@
 
   function tryIngestText(text) {
     if (!text || typeof text !== 'string') return;
+    if (text.length > 3_000_000) return; // 超大响应直接跳过，避免解析阻塞主线程
     if (!/noteCard|note_card|displayTitle|display_title/.test(text)) return;
     try { ingest(JSON.parse(text), 0); } catch (e) {}
   }
 
   const U = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
-  // fetch：克隆响应后解析，不影响页面原有逻辑
+  // v1.2 关键修复：仅对 API 响应做处理，彻底跳过图片/视频/字体等静态资源
+  // 判断依据：请求 URL 含 /api/ 或响应 Content-Type 为 json。避免 clone().text() 拖垮图片加载。
+  function isApiCall(url, res) {
+    try {
+      if (url && /\/api\//.test(url)) return true;
+      if (res && res.headers && typeof res.headers.get === 'function') {
+        const ct = res.headers.get('content-type') || '';
+        return /json/i.test(ct);
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // fetch：仅克隆 API 响应，静态资源零开销放行
   try {
     const origFetch = U.fetch;
     if (typeof origFetch === 'function') {
       U.fetch = function (...args) {
         const p = origFetch.apply(this, args);
         try {
+          const reqUrl = typeof args[0] === 'string' ? args[0]
+            : (args[0] && args[0].url) || '';
+          // 只对完成的响应做轻量判断；clone().text() 仅留给 API/JSON 响应。
+          // 图片/视频等静态资源不会产生 clone 或文本读取，零额外开销。
           Promise.resolve(p).then(res => {
-            if (res && typeof res.clone === 'function') {
+            if (res && typeof res.clone === 'function' && isApiCall(reqUrl, res)) {
               res.clone().text().then(tryIngestText).catch(() => {});
             }
             return res;
@@ -216,13 +236,25 @@
     }
   } catch (e) {}
 
-  // XHR：被动读取响应文本
+  // XHR：先装 open 记录 URL，再装 send 判断是否为 API
   try {
+    const origOpen = U.XMLHttpRequest.prototype.open;
+    U.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      this.__xhsUrl = typeof url === 'string' ? url : '';
+      return origOpen.call(this, method, url, ...rest);
+    };
     const origSend = U.XMLHttpRequest.prototype.send;
     U.XMLHttpRequest.prototype.send = function (...args) {
-      this.addEventListener('load', function () {
-        try { tryIngestText(this.responseText || (typeof this.response === 'string' ? this.response : '')); } catch (e) {}
-      });
+      const url = this.__xhsUrl || '';
+      if (isApiCall(url, null)) {
+        this.addEventListener('load', function () {
+          try {
+            const ct = (this.getResponseHeader && this.getResponseHeader('content-type')) || '';
+            if (!/json/i.test(ct)) return;
+            tryIngestText(this.responseText || (typeof this.response === 'string' ? this.response : ''));
+          } catch (e) {}
+        });
+      }
       return origSend.apply(this, args);
     };
   } catch (e) {}
@@ -321,6 +353,54 @@
   }
 
   /* ==================== DOM 层：笔记卡片 ==================== */
+
+  // v1.3 核心修复：不再 display:none 卡片、不再插入兄弟节点。
+  // 小红书首页是瀑布流布局，卡片尺寸/位置由站点 JS 计算，隐藏或插入节点会让
+  // 容器高度归零 → 图片懒加载永不触发 → 页面表现为一直"加载中"。
+  // 现在改为在卡片内部叠加绝对定位遮罩：卡片原尺寸不变，页面布局完全不受影响。
+  function concealCard(card, verdict, note) {
+    if (!card.isConnected) return;
+    // 自愈：遮罩被站点重渲染清掉时重建
+    const existing = card.querySelector(':scope > .xhs-cleaner-mask');
+    if (card.dataset.xcConcealed === '1' && existing) return;
+
+    card.dataset.xcConcealed = '1';
+    card.dataset.xcReason = verdict.reason || '已过滤';
+    card.dataset.xcNoteId = note.id || '';
+    card.dataset.xcTitle = (note.title || '').slice(0, 28);
+    if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
+    if (existing) existing.remove();
+
+    const mask = document.createElement('div');
+    mask.className = 'xhs-cleaner-mask';
+    const box = document.createElement('div');
+    box.className = 'xc-box';
+    const label = document.createElement('span');
+    label.className = 'xc-label';
+    label.textContent = '已隐藏：' + verdict.reason;
+    const btn = document.createElement('button');
+    btn.className = 'xc-btn';
+    btn.textContent = '仍要查看';
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (note.id) { allowed.add(note.id); persistAllowed(); }
+      card.dataset.xcConcealed = '';
+      mask.remove();
+    };
+    box.appendChild(label);
+    if (note.title) {
+      const sub = document.createElement('span');
+      sub.className = 'xc-sub';
+      sub.textContent = note.title.slice(0, 28);
+      box.appendChild(sub);
+    }
+    box.appendChild(btn);
+    mask.appendChild(box);
+    // 阻断点击穿透到卡片链接
+    mask.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); });
+    card.appendChild(mask);
+  }
   function extractFromCard(card) {
     const link = card.querySelector('a[href*="/explore/"], a[href*="/discovery/item/"], a.cover');
     let id = '';
@@ -343,32 +423,18 @@
     };
   }
 
-  function makePlaceholder(card, verdict, note) {
-    if (!card.parentNode) return;
-    if (card.parentNode.querySelector('.xhs-cleaner-ph[data-for="' + (note.id || '') + '"]')) return;
-    const ph = document.createElement('div');
-    ph.className = 'xhs-cleaner-ph';
-    ph.setAttribute('data-for', note.id || '');
-    ph.style.cssText = 'display:flex;align-items:center;gap:8px;padding:10px 12px;margin:6px 0;border:1px dashed #d0d0d0;border-radius:8px;background:#fafafa;color:#888;font-size:12px;';
-    const label = document.createElement('span');
-    label.textContent = '已隐藏：' + verdict.reason + (note.title ? '  「' + note.title.slice(0, 24) + '」' : '');
-    const btn = document.createElement('button');
-    btn.textContent = '仍要查看';
-    btn.style.cssText = 'margin-left:auto;border:1px solid #ff2e4d;color:#ff2e4d;background:#fff;border-radius:14px;padding:3px 10px;cursor:pointer;font-size:12px;';
-    btn.onclick = () => {
-      if (note.id) { allowed.add(note.id); persistAllowed(); }
-      card.style.removeProperty('display');
-      ph.remove();
-    };
-    ph.appendChild(label);
-    ph.appendChild(btn);
-    card.parentNode.insertBefore(ph, card);
-  }
-
   function scanCards() {
     if (!config.enabled) return;
     const cards = document.querySelectorAll('section.note-item, .note-item, .feeds-page .note-item');
     cards.forEach(card => {
+      // 已遮盖的卡片：只做自愈（遮罩被站点重渲染清掉时重建），不重复判定
+      if (card.dataset.xcConcealed === '1') {
+        if (!card.querySelector(':scope > .xhs-cleaner-mask')) {
+          concealCard(card, { reason: card.dataset.xcReason || '已过滤' },
+            { id: card.dataset.xcNoteId || '', title: card.dataset.xcTitle || '' });
+        }
+        return;
+      }
       if (processedCards.has(card)) return;
       if (!card.querySelector('.title, a.cover, a[href*="/explore/"]')) return;
       processedCards.add(card);
@@ -378,8 +444,7 @@
       if (verdict) {
         hiddenIds.add(note.id);
         stats[verdict.category]++;
-        card.style.setProperty('display', 'none', 'important');
-        makePlaceholder(card, verdict, note);
+        concealCard(card, verdict, note);
       }
     });
     updateBadge();
@@ -399,33 +464,46 @@
     };
   }
 
-  function makeCommentPlaceholder(el, verdict, c) {
-    if (!el.parentNode) return;
+  // 评论同样改为覆盖式遮罩：不 display:none，避免改变评论列表高度影响分页/懒加载。
+  function concealComment(el, verdict, c) {
+    if (!el.isConnected) return;
+    const existing = el.querySelector(':scope > .xhs-cleaner-cmask');
+    if (el.dataset.xcConcealed === '1' && existing) return;
+    el.dataset.xcConcealed = '1';
+    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+    if (existing) existing.remove();
     const key = c.fingerprint || c.content.slice(0, 16);
-    if (el.parentNode.querySelector('.xhs-cleaner-cph[data-for="' + key + '"]')) return;
-    const ph = document.createElement('div');
-    ph.className = 'xhs-cleaner-cph';
-    ph.setAttribute('data-for', key);
-    ph.style.cssText = 'padding:6px 10px;margin:4px 0;border-left:2px solid #ff2e4d;background:#fff5f6;color:#999;font-size:12px;';
+    const mask = document.createElement('div');
+    mask.className = 'xhs-cleaner-cmask';
     const label = document.createElement('span');
+    label.className = 'xc-label';
     label.textContent = '已隐藏评论：' + verdict.reason;
     const btn = document.createElement('button');
+    btn.className = 'xc-btn';
     btn.textContent = '仍要看';
-    btn.style.cssText = 'margin-left:8px;border:1px solid #ff2e4d;color:#ff2e4d;background:#fff;border-radius:12px;padding:1px 8px;cursor:pointer;font-size:11px;';
-    btn.onclick = () => {
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       if (key) { allowed.add('c:' + key); persistAllowed(); }
-      el.style.removeProperty('display');
-      ph.remove();
+      el.dataset.xcConcealed = '';
+      mask.remove();
     };
-    ph.appendChild(label);
-    ph.appendChild(btn);
-    el.parentNode.insertBefore(ph, el);
+    mask.appendChild(label);
+    mask.appendChild(btn);
+    mask.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); });
+    el.appendChild(mask);
   }
 
   function scanComments() {
     if (!config.enabled || !config.rules.comment) return;
     const items = document.querySelectorAll('.comment-item');
     items.forEach(el => {
+      if (el.dataset.xcConcealed === '1') {
+        if (!el.querySelector(':scope > .xhs-cleaner-cmask')) {
+          concealComment(el, { reason: '已过滤' }, { content: '', fingerprint: '' });
+        }
+        return;
+      }
       if (processedComments.has(el)) return;
       const contentEl = el.querySelector('.note-text, .ai-comment-text-container, .text-content, .desc');
       if (!contentEl) return;
@@ -436,8 +514,7 @@
       const verdict = checkComment(c);
       if (verdict) {
         stats.comment++;
-        el.style.setProperty('display', 'none', 'important');
-        makeCommentPlaceholder(el, verdict, c);
+        concealComment(el, verdict, c);
       }
     });
   }
@@ -466,6 +543,19 @@
       #xhs-cleaner-panel .tip{color:#999;font-size:11px;line-height:1.5;margin-top:8px;}
       #xhs-cleaner-panel .stats{background:#f8f8f8;border-radius:6px;padding:8px;font-size:12px;color:#666;}
       #xhs-cleaner-panel .sec{margin-top:10px;padding-top:8px;border-top:1px solid #eee;font-weight:600;font-size:12px;color:#555;}
+      /* v1.3 覆盖式遮罩：绝对定位在卡片内部，不改变卡片尺寸与文档流 */
+      .xhs-cleaner-mask{position:absolute;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
+        background:rgba(250,250,250,.97);border-radius:inherit;padding:12px;box-sizing:border-box;cursor:default;}
+      .xhs-cleaner-mask .xc-box{display:flex;flex-direction:column;align-items:center;gap:7px;text-align:center;}
+      .xhs-cleaner-mask .xc-label{color:#888;font-size:12px;line-height:1.5;}
+      .xhs-cleaner-mask .xc-sub{color:#bbb;font-size:11px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+      .xhs-cleaner-mask .xc-btn{border:1px solid #ff2e4d;color:#ff2e4d;background:#fff;border-radius:14px;
+        padding:3px 12px;cursor:pointer;font-size:12px;}
+      .xhs-cleaner-cmask{position:absolute;inset:0;z-index:20;display:flex;align-items:center;gap:8px;
+        background:rgba(255,245,246,.97);border-radius:4px;padding:4px 10px;box-sizing:border-box;font-size:12px;cursor:default;}
+      .xhs-cleaner-cmask .xc-label{color:#999;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+      .xhs-cleaner-cmask .xc-btn{border:1px solid #ff2e4d;color:#ff2e4d;background:#fff;border-radius:12px;
+        padding:1px 8px;cursor:pointer;font-size:11px;flex-shrink:0;}
     `;
     document.head.appendChild(st);
   }
@@ -481,7 +571,7 @@
     panel.id = 'xhs-cleaner-panel';
     panel.style.display = 'none';
     panel.innerHTML = `
-      <h3>小红书内容净化器 v1.1</h3>
+      <h3>小红书内容净化器 v1.3</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
       <div class="row">
         <label style="margin:0"><input type="checkbox" id="c-ad" ${config.rules.ad ? 'checked' : ''}> 广告</label>
@@ -519,7 +609,7 @@
         <button id="c-reset" class="ghost">恢复默认</button>
         <button id="c-close" class="ghost">关闭</button>
       </div>
-      <div class="tip">说明：① 旧帖过滤仅在接口返回发布时间时生效，推荐流卡片通常无时间。② 评论软广为启发式判断，可能误伤，点「仍要看」可单条放行。③ 评论为懒加载，向下滚动才会扫描新评论。</div>
+      <div class="tip">说明：① 旧帖过滤仅在接口返回发布时间时生效，推荐流卡片通常无时间。② 评论软广为启发式判断，可能误伤，点「仍要看」可单条放行。③ 评论为懒加载，向下滚动才会扫描新评论。④ 若页面异常卡慢，取消勾选「启用过滤」即可暂停过滤（首次需刷新生效）。</div>
     `;
     document.body.appendChild(panel);
 
@@ -575,19 +665,46 @@
   }
 
   /* ==================== 启动 ==================== */
+  // 扫描调度：节流合并 + 后台标签页跳过 + 忽略自身节点引起的 DOM 变动，
+  // 避免扫描 → 插入遮罩 → 再次触发扫描的自我循环。
+  let scanScheduled = false;
+
+  function isOurNode(node) {
+    if (!node || node.nodeType !== 1) return true;
+    const cls = node.classList;
+    if (cls && (cls.contains('xhs-cleaner-mask') || cls.contains('xhs-cleaner-cmask'))) return true;
+    return node.id === 'xhs-cleaner-fab' || node.id === 'xhs-cleaner-panel' || node.id === 'xhs-cleaner-style';
+  }
+
+  function scheduleScan() {
+    if (scanScheduled) return;
+    scanScheduled = true;
+    setTimeout(() => {
+      scanScheduled = false;
+      if (document.hidden) return;
+      try { scanCards(); scanComments(); } catch (e) {}
+    }, 500);
+  }
+
   function start() {
     initUI();
     try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
     setTimeout(() => {
       try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
-      scanCards();
-      scanComments();
-    }, 1200);
-    const mo = new MutationObserver(() => { scanCards(); scanComments(); });
+      scheduleScan();
+    }, 1500);
+    const mo = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        const nodes = m.addedNodes.length ? m.addedNodes : m.removedNodes;
+        for (const node of nodes) {
+          if (!isOurNode(node)) { scheduleScan(); return; }
+        }
+      }
+    });
     mo.observe(document.body, { childList: true, subtree: true });
-    setInterval(scanCards, 1000);
-    setInterval(scanComments, 800);
-    setInterval(updateStatsPanel, 2000);
+    // 低频兜底：5 秒一次（替代 3 秒），配合 500ms 节流
+    setInterval(scheduleScan, 5000);
+    setInterval(updateStatsPanel, 3000);
   }
 
   if (document.readyState === 'loading') {
