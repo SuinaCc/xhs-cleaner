@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小红书内容净化器（去广告 / 低质 / 旧帖 / 评论软广）
 // @namespace    https://github.com/workbuddy/xhs-cleaner
-// @version      1.3.0
-// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.3 修复页面卡加载：改为布局零侵入的覆盖式遮罩，不再 display:none / 插入兄弟节点，避免破坏瀑布流高度与图片懒加载。纯本地过滤，不上传任何数据。
+// @version      1.4.0
+// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.4 修复控制台成片报错与页面加载异常：仅在顶层框架执行，延迟到水合完成后介入；v1.3 改为布局零侵入遮罩。纯本地过滤，不上传任何数据。
 // @author       WorkBuddy
 // @match        https://www.xiaohongshu.com/*
 // @match        https://xiaohongshu.com/*
@@ -16,6 +16,14 @@
 
 (function () {
   'use strict';
+
+  // v1.4：仅在顶层框架执行。小红书页面内含大量 iframe（埋点、AI Agent、广告等），
+  // 在每个 iframe 里重写 fetch/XHR 会破坏其内嵌 SDK，表现为控制台成片 VMxxx Error。
+  try {
+    if (window.top !== window.self) return;
+  } catch (e) {
+    return; // 跨域访问 top 抛错时同样退出
+  }
 
   /* ==================== 默认配置 ==================== */
   const DEFAULT_CONFIG = {
@@ -233,6 +241,7 @@
         } catch (e) {}
         return p;
       };
+      U.fetch.__xcHooked = true;
     }
   } catch (e) {}
 
@@ -571,7 +580,7 @@
     panel.id = 'xhs-cleaner-panel';
     panel.style.display = 'none';
     panel.innerHTML = `
-      <h3>小红书内容净化器 v1.3</h3>
+      <h3>小红书内容净化器 v1.4</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
       <div class="row">
         <label style="margin:0"><input type="checkbox" id="c-ad" ${config.rules.ad ? 'checked' : ''}> 广告</label>
@@ -664,6 +673,47 @@
     document.body.appendChild(fab);
   }
 
+  /* ==================== 自诊断 ==================== */
+  // 在页面控制台执行 __xhsCleanerDiag() 可查看：执行帧、钩子状态、卡片数、
+  // 媒体总数与已加载数（mediaLoaded 远小于 media 说明图片确实没加载）。
+  function exposeDiagnostics() {
+    try {
+      U.__xhsCleanerDiag = function () {
+        const cards = document.querySelectorAll('.note-item');
+        const media = document.querySelectorAll('.note-item img, .note-item video, .cover img');
+        let loaded = 0;
+        media.forEach(el => {
+          if (el.tagName === 'IMG') { if (el.complete && el.naturalWidth > 0) loaded++; }
+          else if (el.readyState >= 2) loaded++;
+        });
+        return {
+          version: '1.4.0',
+          frame: window.top === window.self ? 'top' : 'iframe',
+          enabled: config.enabled,
+          rules: Object.assign({}, config.rules),
+          hooks: { fetch: !!(U.fetch && U.fetch.__xcHooked) },
+          dom: {
+            noteItems: cards.length,
+            concealedCards: document.querySelectorAll('.xhs-cleaner-mask').length,
+            commentItems: document.querySelectorAll('.comment-item').length,
+            concealedComments: document.querySelectorAll('.xhs-cleaner-cmask').length,
+            media: media.length,
+            mediaLoaded: loaded
+          },
+          stats: Object.assign({}, stats)
+        };
+      };
+      U.__xhsCleanerOff = function () {
+        try {
+          config.enabled = false;
+          document.querySelectorAll('.xhs-cleaner-mask, .xhs-cleaner-cmask').forEach(n => n.remove());
+          document.querySelectorAll('[data-xc-concealed]').forEach(n => { n.dataset.xcConcealed = ''; });
+        } catch (e) {}
+        return '已临时关闭过滤（刷新页面即恢复原状）';
+      };
+    } catch (e) {}
+  }
+
   /* ==================== 启动 ==================== */
   // 扫描调度：节流合并 + 后台标签页跳过 + 忽略自身节点引起的 DOM 变动，
   // 避免扫描 → 插入遮罩 → 再次触发扫描的自我循环。
@@ -687,6 +737,7 @@
   }
 
   function start() {
+    exposeDiagnostics();
     initUI();
     try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
     setTimeout(() => {
@@ -707,9 +758,16 @@
     setInterval(updateStatsPanel, 3000);
   }
 
+  // 延迟介入：等首屏 SSR 水合完成后再扫描与添加遮罩，避免 "Hydration ... mismatches"。
+  function boot() {
+    setTimeout(() => {
+      try { start(); } catch (e) {}
+    }, 1800);
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', start);
+    document.addEventListener('DOMContentLoaded', boot);
   } else {
-    start();
+    boot();
   }
 })();
