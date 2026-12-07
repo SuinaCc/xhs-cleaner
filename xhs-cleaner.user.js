@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小红书内容净化器（去广告 / 低质 / 旧帖 / 评论软广）
 // @namespace    https://github.com/workbuddy/xhs-cleaner
-// @version      1.5.2
-// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.5 纯 CSS 遮罩零 DOM 插入解决卡顿；v1.5.2 恢复发布时间来源（仅首屏抓一次接口）。纯本地过滤，不上传任何数据。
+// @version      1.6.0
+// @description  在小红书网页版自动识别并遮盖变相广告、低质水文、陈旧笔记与评论区软广。v1.6 性能修复：去掉 innerText 强制布局、遍历加节点预算、扫描分批限流，并新增"轻量模式"排查卡顿。纯本地过滤，不上传任何数据。
 // @author       WorkBuddy
 // @match        https://www.xiaohongshu.com/*
 // @match        https://xiaohongshu.com/*
@@ -67,6 +67,7 @@
     commentSpamThreshold: 3, // 相同内容指纹重复达到该次数视为刷屏
     netHook: false, // 面板可开：持续读取接口响应（可能影响加载，默认关）
     netHookOnce: true, // 内建：仅读取首个 feed 响应获取发布时间，抓完立即还原 fetch，风险极低
+    countOnly: false, // 轻量模式：只统计不遮罩，用于排查卡顿
     whitelist: [] // 作者昵称，完全放行（笔记与评论均生效）
   };
 
@@ -174,8 +175,19 @@
   }
 
   /* ==================== 网络层：被动采集元数据 ==================== */
+  // v1.6：遍历带节点预算。__INITIAL_STATE__ / feed 响应可能有数万节点，
+  // 无上限递归会直接冻结主线程（这是本轮卡顿的主因之一）。
+  const INGEST_BUDGET = 4000;
+  let ingestBudget = INGEST_BUDGET;
+
+  function ingestRoot(obj) {
+    ingestBudget = INGEST_BUDGET;
+    ingest(obj, 0);
+  }
+
   function ingest(obj, depth) {
-    if (!obj || typeof obj !== 'object' || (depth || 0) > 14) return;
+    if (!obj || typeof obj !== 'object' || (depth || 0) > 10) return;
+    if (--ingestBudget < 0) return; // 预算耗尽立即收手
     if (Array.isArray(obj)) {
       for (const item of obj) ingest(item, (depth || 0) + 1);
       return;
@@ -204,9 +216,9 @@
 
   function tryIngestText(text) {
     if (!text || typeof text !== 'string') return;
-    if (text.length > 3_000_000) return; // 超大响应直接跳过，避免解析阻塞主线程
+    if (text.length > 1_200_000) return; // 超大响应直接跳过
     if (!/noteCard|note_card|displayTitle|display_title/.test(text)) return;
-    try { ingest(JSON.parse(text), 0); } catch (e) {}
+    try { ingestRoot(JSON.parse(text)); } catch (e) {}
   }
 
   const U = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -409,7 +421,9 @@
     const authorEl = card.querySelector('.author .name, .author-wrapper .name, .name');
     const likeEl = card.querySelector('.like-wrapper .count, .count, .interactions .like .count');
     const meta = metaMap.get(id) || {};
-    const text = card.innerText || '';
+    // textContent 而不是 innerText：innerText 会强制同步布局计算，
+    // 对几百张卡片逐张调用会直接拖死主线程。
+    const text = card.textContent || '';
     // 只把「匹配到的时间片段」交给 parseTime，而不是整段卡片文本；
     // 整段传参会让 parseTime 误抓标题里的数字（例如评分 4.5、价格 1999）。
     const timeText = extractTimeText(card, text);
@@ -425,7 +439,9 @@
   // 从卡片里找发布时间：优先专用时间元素，再退回全文精确匹配。
   function extractTimeText(card, text) {
     const TIME_RE = /(\d+\s*(?:秒|分钟|小时|天|周|个月|年)前|刚刚|昨天|前天|今天|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}[-/.月]\d{1,2}[日号])/;
-    const el = card.querySelector('[class*="time"], [class*="date"], .publish-time, .bottom .time');
+    // 只用具体类名选择器：`[class*="time"]` 这类属性子串匹配无法走索引，
+    // 每张卡都遍历整棵子树，是另一个隐形性能杀手。
+    const el = card.querySelector('.time, .date, .publish-time, .bottom .time, .footer .time');
     if (el) {
       const m = (el.textContent || '').match(TIME_RE);
       if (m) return m[1];
@@ -437,10 +453,12 @@
   function scanCards() {
     if (!config.enabled || showAll) return;
     const cards = document.querySelectorAll('.note-item');
+    let budget = 200; // 每轮最多处理的新卡片，滚动时分批消化，避免单次长任务
     for (let i = 0; i < cards.length; i++) {
       const card = cards[i];
       if (card.classList.contains('xc-hidden')) continue;
       if (processedCards.has(card)) continue;
+      if (--budget < 0) break;
       if (!card.querySelector('.title, a.cover, a[href*="/explore/"]')) continue;
       processedCards.add(card);
       stats.scanned++;
@@ -449,7 +467,7 @@
       if (verdict) {
         hiddenIds.add(note.id);
         stats[verdict.category]++;
-        concealCard(card, verdict, note);
+        if (!config.countOnly) concealCard(card, verdict, note);
       }
     }
     updateBadge();
@@ -483,10 +501,12 @@
   function scanComments() {
     if (!config.enabled || showAll || !config.rules.comment) return;
     const items = document.querySelectorAll('.comment-item');
+    let budget = 300;
     for (let i = 0; i < items.length; i++) {
       const el = items[i];
       if (el.classList.contains('xc-chidden')) continue;
       if (processedComments.has(el)) continue;
+      if (--budget < 0) break;
       const contentEl = el.querySelector('.note-text, .ai-comment-text-container, .text-content, .desc');
       if (!contentEl) continue;
       processedComments.add(el);
@@ -551,10 +571,11 @@
     panel.id = 'xhs-cleaner-panel';
     panel.style.display = 'none';
     panel.innerHTML = `
-      <h3>小红书内容净化器 v1.5.2</h3>
+      <h3>小红书内容净化器 v1.6</h3>
       <label><input type="checkbox" id="c-en" ${config.enabled ? 'checked' : ''}> 启用过滤</label>
       <label><input type="checkbox" id="c-showall"> 临时显示全部内容（仅本次会话）</label>
-      <label><input type="checkbox" id="c-nethook-once" ${config.netHookOnce ? 'checked' : ''}> 首屏抓取发布时间（仅读取首个 feed 响应一次，默认开）</label>
+      <label><input type="checkbox" id="c-countonly" ${config.countOnly ? 'checked' : ''}> 轻量模式（只统计、不遮罩；排查卡顿时先开这个）</label>
+      <label><input type="checkbox" id="c-nethook-once" ${config.netHookOnce ? 'checked' : ''}> 首屏抓取发布时间（只读一次 feed 响应，默认开）</label>
       <label><input type="checkbox" id="c-nethook" ${config.netHook ? 'checked' : ''}> 增强识别（持续读取接口响应，可能影响页面加载，默认关）</label>
       <div class="row">
         <label style="margin:0"><input type="checkbox" id="c-ad" ${config.rules.ad ? 'checked' : ''}> 广告</label>
@@ -616,6 +637,7 @@
       config.commentSpamThreshold = Math.max(2, Number(panel.querySelector('#c-spam').value) || 3);
       config.netHook = panel.querySelector('#c-nethook').checked;
       config.netHookOnce = panel.querySelector('#c-nethook-once').checked;
+      config.countOnly = panel.querySelector('#c-countonly').checked;
       config.whitelist = panel.querySelector('#c-wl').value.split(/\n+/).map(s => s.trim()).filter(Boolean);
       config.adKeywords = splitWords(panel.querySelector('#c-adkw').value);
       config.lowKeywords = splitWords(panel.querySelector('#c-lowkw').value);
@@ -634,15 +656,17 @@
   }
 
   function updateStatsPanel() {
-    const el = document.getElementById('c-stats');
-    if (!el) return;
-    let text = `扫描 笔记${stats.scanned}/评论${stats.commentScanned} · 广告${stats.ad} · 低质${stats.low} · 旧帖${stats.old} · 评论软广${stats.comment} · 时间未知${stats.unknownTime}`;
-    // 推荐流卡片本身通常不渲染发布时间，时间未知占比高时给出解释，避免误解为脚本失效
-    if (stats.scanned > 0 && stats.unknownTime / stats.scanned > 0.6) {
-      text += '\n推荐流卡片不带发布时间，「旧帖」规则请在搜索结果 / 个人主页等带日期的页面使用';
-    }
-    el.textContent = text;
-    el.style.whiteSpace = 'pre-line';
+    try {
+      const el = document.getElementById('c-stats');
+      if (!el) return;
+      let text = `扫描 笔记${stats.scanned}/评论${stats.commentScanned} · 广告${stats.ad} · 低质${stats.low} · 旧帖${stats.old} · 评论软广${stats.comment} · 时间未知${stats.unknownTime}`;
+      // 推荐流卡片本身通常不渲染发布时间，时间未知占比高时给出解释，避免误解为脚本失效
+      if (stats.scanned > 0 && stats.unknownTime / stats.scanned > 0.6) {
+        text += '\n推荐流卡片不带发布时间，「旧帖」规则请在搜索结果 / 个人主页等带日期的页面使用';
+      }
+      el.textContent = text;
+      el.style.whiteSpace = 'pre-line';
+    } catch (e) {}
   }
 
   function initUI() {
@@ -717,7 +741,7 @@
     initUI();
     // v1.5.1：__INITIAL_STATE__ 是页面自带全局变量，读取零网络开销，
     // 是首屏帖子发布时间的主要来源（此前误随网络钩子一起被关掉了）。
-    try { ingest(U.__INITIAL_STATE__, 0); } catch (e) {}
+    try { ingestRoot(U.__INITIAL_STATE__); } catch (e) {}
     if (config.netHook) {
       try { installNetHooks(false); } catch (e) {}
     } else if (config.netHookOnce) {
@@ -726,8 +750,8 @@
     // v1.5：纯轮询，不使用 MutationObserver。
     // 彻底消除"扫描 → 改 class → 触发 MO → 再扫描"的自我循环风险。
     setTimeout(() => { try { scanCards(); scanComments(); } catch (e) {} }, 600);
-    setInterval(() => { try { scanCards(); scanComments(); } catch (e) {} }, 1500);
-    setInterval(updateStatsPanel, 3000);
+    setInterval(() => { try { scanCards(); scanComments(); } catch (e) {} }, 3000);
+    setInterval(() => { try { updateStatsPanel(); } catch (e) {} }, 3000);
   }
 
   // 延迟介入：等首屏 SSR 水合完成后再扫描与添加遮罩，避免 "Hydration ... mismatches"。
